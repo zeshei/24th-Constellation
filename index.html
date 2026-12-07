@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Le Chant du Soleil — Prototype</title>
+<style>
+:root { color-scheme: dark; --gold:#e5c581; --muted:#a9afc5; --line:#39405b; }
+* { box-sizing:border-box; } body { margin:0; min-height:100vh; background:radial-gradient(ellipse at 50% 0%,#26304a,#101423 60%); color:#f4efe4; font-family:system-ui,sans-serif; }
+main { max-width:740px; margin:auto; padding:32px 16px 40px; } header { text-align:center; margin-bottom:28px; } .eyebrow { text-transform:uppercase; letter-spacing:.22em; font-size:.7rem; color:var(--gold); } .sun {font-size:52px;color:var(--gold);line-height:1.2;} h1 {font-family:Georgia,serif;font-weight:400;font-size:clamp(2rem,7vw,3rem);margin:8px 0;} p {line-height:1.55;} .muted,small {color:var(--muted);} .panel {background:#171d30;border:1px solid var(--line);border-radius:16px;padding:18px;margin:14px 0;} .status {display:flex;align-items:center;gap:8px;font-size:.88rem;color:var(--muted);} .dot {width:9px;height:9px;background:#737c95;border-radius:50%;} .dot.active {background:#7bd4ae;box-shadow:0 0 12px #7bd4ae66;} .readout {display:flex;align-items:baseline;gap:12px;flex-wrap:wrap;margin:15px 0;} #note {font-size:2.1rem;color:var(--gold);font-variant-numeric:tabular-nums;} #freq {color:var(--muted);font-variant-numeric:tabular-nums;} .track {height:5px;background:#343b51;border-radius:10px;overflow:hidden;} #level {height:100%;width:0;background:#7bd4ae;transition:width .08s;} .paper {background:#f4eedf;color:#242b3a;border-radius:10px;padding:7px;overflow-x:auto;} svg {display:block;width:100%;min-width:300px;height:auto;} .controls {display:flex;gap:8px;flex-wrap:wrap;margin-top:16px;} button {font:inherit;font-weight:600;cursor:pointer;border:1px solid #525b77;background:#262e43;color:#f5f0e5;border-radius:10px;padding:12px 15px;min-height:44px;} button.primary {background:var(--gold);color:#24202a;border-color:var(--gold);flex:1;} button:disabled {opacity:.45;cursor:default;} button:focus-visible {outline:3px solid #8cc9ff;outline-offset:3px;} #result {min-height:25px;margin:14px 0 0;color:var(--gold);} #result.win {color:#91e2ba;font-weight:650;} details {font-size:.9rem;} summary {cursor:pointer;color:var(--muted);padding:6px 0;} .keys button {min-width:55px;flex:1;} footer {text-align:center;font-size:.78rem;color:var(--muted);margin-top:20px;}
+</style>
+</head>
+<body><main>
+<header><div class="eyebrow">Observatoire · Épreuve musicale</div><div class="sun" aria-hidden="true">☉</div><h1>Le Chant du Soleil</h1><p class="muted">Jouer la mélodie pour révéler le secret.</p></header>
+<section class="panel" aria-label="Acquisition audio">
+<div class="status"><span id="dot" class="dot"></span><span id="status" role="status">Microphone désactivé</span></div>
+<div class="readout"><strong id="note">—</strong><span id="freq">— Hz</span></div><div class="track" aria-hidden="true"><div id="level"></div></div>
+<div class="controls"><button class="primary" id="start">Activer le microphone</button><button id="stop" disabled>Arrêter</button></div>
+</section>
+<section class="panel"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px"><strong>Partition</strong><small id="count">0 note</small></div>
+<div class="paper" id="paper"><svg id="staff" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Partition des notes détectées"></svg></div>
+<p id="result" role="status">En attente de la mélodie…</p><div class="controls"><button id="reset">Effacer la partition</button></div></section>
+<section class="panel"><details><summary>Mode de test — organisateur</summary><p>Référence du prototype : La4 – Fa4 – Ré5 – La4 – Fa4 – Ré5. Les transpositions globales sont acceptées. Une erreur de note est tolérée sur les six dernières notes.</p><p>Les boutons ci-dessous simulent des notes détectées (sans produire de son). Le test valide l'affichage et la logique de jeu, pas le microphone.</p><div class="controls keys" id="keys"></div></details></section>
+<footer>Prototype autonome · Aucun enregistrement ni transfert audio</footer></main>
+<script>
+'use strict';
+const arrReference = [69,65,74,69,65,74];
+const arrNames = ['Do','Do♯','Ré','Ré♯','Mi','Fa','Fa♯','Sol','Sol♯','La','La♯','Si'];
+const arrSteps = [0,0,1,1,2,3,3,4,4,5,5,6];
+const arrNotes = [];
+const objUi = Object.fromEntries(['dot','status','note','freq','level','start','stop','staff','paper','count','result','reset','keys'].map(strId => [strId,document.getElementById(strId)]));
+let objContext = null, objStream = null, objAnalyser = null, objSource = null, arrSamples = null;
+let iTimer = null, iGeneration = 0, iCandidate = null, iHeld = null, fCandidateStart = 0, fSilenceStart = null, bWon = false;
+
+function NoteName(iMidi)
+{
+    return arrNames[((iMidi % 12)+12)%12] + (Math.floor(iMidi/12)-1);
+}
+function FrequencyToMidi(fFrequency)
+{
+    return Math.round(69 + 12*Math.log2(fFrequency/440));
+}
+// YIN-style difference function with cumulative mean normalization.
+function DetectPitch(arrInput, fSampleRate)
+{
+    const iDecimation = Math.max(1,Math.floor(fSampleRate/12000));
+    const fRate = fSampleRate/iDecimation;
+    const iLength = Math.floor(arrInput.length/iDecimation);
+    const arrSignal = new Float32Array(iLength);
+    let fMean = 0, fPower = 0;
+    for (let i=0;i<iLength;i++)
+    {
+        let fSum=0;
+        for (let j=0;j<iDecimation;j++) { fSum+=arrInput[i*iDecimation+j]; }
+        arrSignal[i]=fSum/iDecimation; fMean+=arrSignal[i];
+    }
+    fMean/=iLength;
+    for (let i=0;i<iLength;i++) { arrSignal[i]-=fMean; fPower+=arrSignal[i]*arrSignal[i]; }
+    const fRms=Math.sqrt(fPower/iLength);
+    if (fRms<0.008) { return {fRms,fFrequency:0,fConfidence:0}; }
+    const iMin=Math.max(2,Math.floor(fRate/2000));
+    const iMax=Math.min(Math.ceil(fRate/150),Math.floor(iLength/2)-1);
+    const iWindow=iLength-iMax;
+    const arrDiff=new Float64Array(iMax+1);
+    arrDiff[0]=1;
+    let fTotal=0;
+    for (let iLag=1;iLag<=iMax;iLag++)
+    {
+        let fSum=0;
+        for (let i=0;i<iWindow;i++) { const fDelta=arrSignal[i]-arrSignal[i+iLag]; fSum+=fDelta*fDelta; }
+        fTotal+=fSum; arrDiff[iLag]=fTotal>0?fSum*iLag/fTotal:1;
+    }
+    let iBest=-1;
+    for (let i=iMin;i<iMax;i++)
+    {
+        if (arrDiff[i]<0.15)
+        {
+            while (i+1<=iMax && arrDiff[i+1]<arrDiff[i]) { i++; }
+            iBest=i; break;
+        }
+    }
+    if (iBest<0 || 1-arrDiff[iBest]<0.85) { return {fRms,fFrequency:0,fConfidence:0}; }
+    let fLag=iBest;
+    if (iBest>1 && iBest<iMax)
+    {
+        const fLeft=arrDiff[iBest-1],fCenter=arrDiff[iBest],fRight=arrDiff[iBest+1];
+        const fDenominator=fLeft-2*fCenter+fRight;
+        if (Math.abs(fDenominator)>1e-12) { fLag+=0.5*(fLeft-fRight)/fDenominator; }
+    }
+    const fFrequency=fRate/fLag;
+    return {fRms,fFrequency:(fFrequency>=150 && fFrequency<=2000)?fFrequency:0,fConfidence:1-arrDiff[iBest]};
+}
+function IsMatch(arrPlayed,arrTarget)
+{
+    if (arrPlayed.length<arrTarget.length) { return false; }
+    const arrTail=arrPlayed.slice(-arrTarget.length);
+    // Compare each possible global transposition, not just the first note.
+    return arrTail.some((iNote,iIndex) =>
+    {
+        const iShift=iNote-arrTarget[iIndex];
+        return arrTail.filter((iValue,i) => iValue===arrTarget[i]+iShift).length>=arrTarget.length-1;
+    });
+}
+function SvgElement(strName,objAttrs,strText)
+{
+    const objElement=document.createElementNS('http://www.w3.org/2000/svg',strName);
+    for (const [strKey,strValue] of Object.entries(objAttrs)) { objElement.setAttribute(strKey,strValue); }
+    if (strText!==undefined) { objElement.textContent=strText; }
+    objUi.staff.append(objElement);
+    return objElement;
+}
+function RenderStaff()
+{
+    const iWidth=Math.max(340,76+arrNotes.length*43);
+    objUi.staff.setAttribute('viewBox',`0 0 ${iWidth} 190`);
+    objUi.staff.style.minWidth=`${iWidth}px`;
+    objUi.staff.replaceChildren();
+    for(let i=0;i<5;i++) { SvgElement('line',{x1:10,x2:iWidth-10,y1:65+i*12,y2:65+i*12,stroke:'#555662','stroke-width':1}); }
+    // Treble clef glyph, with a vector fallback drawn by an explicit path.
+    SvgElement('path',{d:'M31 131 C51 138 53 119 48 101 L33 48 C25 25 43 14 44 31 C46 48 31 63 23 78 C8 104 31 122 47 108 C62 94 48 79 36 85 C27 88 25 101 34 105 M31 131 C21 124 17 141 29 141 C37 141 40 134 37 125',fill:'none',stroke:'#242b3a','stroke-width':3,'stroke-linecap':'round','stroke-linejoin':'round',transform:'translate(8 10) scale(.8)'});
+    for (let i=0;i<arrNotes.length;i++)
+    {
+        const iMidi=arrNotes[i],iPitch=iMidi%12,iOctave=Math.floor(iMidi/12)-1;
+        const iStep=iOctave*7+arrSteps[iPitch]-(4*7+2); // E4 = bottom line.
+        const iY=113-iStep*6, iX=76+i*43;
+        for(let j=-2;j>=iStep;j-=2) { SvgElement('line',{x1:iX-11,x2:iX+11,y1:113-j*6,y2:113-j*6,stroke:'#242b3a'}); }
+        for(let j=10;j<=iStep;j+=2) { SvgElement('line',{x1:iX-11,x2:iX+11,y1:113-j*6,y2:113-j*6,stroke:'#242b3a'}); }
+        if ([1,3,6,8,10].includes(iPitch)) { SvgElement('text',{x:iX-18,y:iY+5,'font-size':16,fill:'#242b3a'},'♯'); }
+        SvgElement('ellipse',{cx:iX,cy:iY,rx:7,ry:4.7,transform:`rotate(-18 ${iX} ${iY})`,fill:'#242b3a'});
+        const bDown=iStep>=4,iStemX=iX+(bDown?-6:6);
+        SvgElement('line',{x1:iStemX,x2:iStemX,y1:iY,y2:iY+(bDown?31:-31),stroke:'#242b3a','stroke-width':1.7});
+        SvgElement('text',{x:iX,y:177,'text-anchor':'middle','font-size':11,fill:'#53576a'},NoteName(iMidi));
+    }
+    objUi.count.textContent=`${arrNotes.length} note${arrNotes.length>1?'s':''}`;
+    objUi.staff.setAttribute('aria-label',arrNotes.length?arrNotes.map(NoteName).join(', '):'Partition vide');
+    objUi.paper.scrollLeft=objUi.paper.scrollWidth;
+}
+function AddNote(iMidi)
+{
+    if(bWon) { return; }
+    arrNotes.push(iMidi);
+    if(arrNotes.length>48) { arrNotes.shift(); }
+    RenderStaff();
+    if(IsMatch(arrNotes,arrReference))
+    {
+        bWon=true; objUi.result.classList.add('win'); objUi.result.textContent='✦ Mélodie reconnue — le secret est déverrouillé.';
+        document.dispatchEvent(new CustomEvent('melody-recognized',{detail:{notes:arrNotes.slice()}}));
+        if(objContext) { StopAudio(); }
+    }
+}
+function ResetGame()
+{
+    arrNotes.length=0; bWon=false; iCandidate=null; iHeld=null; fSilenceStart=null;
+    objUi.result.classList.remove('win'); objUi.result.textContent='En attente de la mélodie…'; RenderStaff();
+}
+function AnalyzeAudio()
+{
+    if(!objAnalyser || bWon) { return; }
+    objAnalyser.getFloatTimeDomainData(arrSamples);
+    const objPitch=DetectPitch(arrSamples,objContext.sampleRate), fNow=performance.now();
+    objUi.level.style.width=`${Math.min(100,objPitch.fRms*400)}%`;
+    if(!objPitch.fFrequency)
+    {
+        objUi.note.textContent='—'; objUi.freq.textContent='— Hz'; iCandidate=null;
+        if(fSilenceStart===null) { fSilenceStart=fNow; }
+        if(fNow-fSilenceStart>=70) { iHeld=null; }
+        return;
+    }
+    fSilenceStart=null;
+    const iMidi=FrequencyToMidi(objPitch.fFrequency);
+    objUi.note.textContent=NoteName(iMidi); objUi.freq.textContent=`${objPitch.fFrequency.toFixed(1)} Hz`;
+    if(iMidi!==iCandidate) { iCandidate=iMidi; fCandidateStart=fNow; }
+    else if(iMidi!==iHeld && fNow-fCandidateStart>=100) { iHeld=iMidi; AddNote(iMidi); }
+}
+async function StartAudio()
+{
+    if(objContext) { return; }
+    if(!window.isSecureContext || !navigator.mediaDevices?.getUserMedia)
+    {
+        objUi.status.textContent='Microphone indisponible : ouvrir via HTTPS ou localhost.'; return;
+    }
+    const AudioClass=window.AudioContext||window.webkitAudioContext;
+    if(!AudioClass) { objUi.status.textContent='Web Audio non pris en charge.'; return; }
+    const iSession=++iGeneration;
+    objUi.start.disabled=true; objUi.stop.disabled=false;
+    objUi.status.textContent='Autorisation microphone…';
+    if(bWon) { ResetGame(); }
+    try
+    {
+        objContext=new AudioClass();
+        const objLocalContext=objContext;
+        await objLocalContext.resume();
+        const objLocalStream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false},video:false});
+        if(iSession!==iGeneration) { objLocalStream.getTracks().forEach(objTrack=>objTrack.stop()); return; }
+        objStream=objLocalStream;
+        objSource=objContext.createMediaStreamSource(objStream);
+        objAnalyser=objContext.createAnalyser(); objAnalyser.fftSize=2048; arrSamples=new Float32Array(objAnalyser.fftSize);
+        objSource.connect(objAnalyser); // No connection to speakers: no acoustic feedback.
+        iCandidate=null; iHeld=null; fSilenceStart=null;
+        objUi.dot.classList.add('active'); objUi.status.textContent='Écoute active';
+        iTimer=setInterval(AnalyzeAudio,20);
+    }
+    catch(objError)
+    {
+        if(iSession!==iGeneration) { return; }
+        StopAudio(); objUi.status.textContent=`Microphone inaccessible (${objError.name}). Vérifier les autorisations.`;
+    }
+}
+function StopAudio()
+{
+    ++iGeneration; clearInterval(iTimer); iTimer=null;
+    if(objStream) { objStream.getTracks().forEach(objTrack=>objTrack.stop()); }
+    if(objSource) { objSource.disconnect(); }
+    if(objContext) { objContext.close().catch(()=>{}); }
+    objContext=null; objStream=null; objAnalyser=null; objSource=null; arrSamples=null;
+    objUi.dot.classList.remove('active'); objUi.status.textContent='Microphone désactivé'; objUi.start.disabled=false; objUi.stop.disabled=true;
+    objUi.note.textContent='—'; objUi.freq.textContent='— Hz'; objUi.level.style.width='0';
+}
+objUi.start.addEventListener('click',StartAudio); objUi.stop.addEventListener('click',StopAudio); objUi.reset.addEventListener('click',ResetGame);
+window.addEventListener('pagehide',StopAudio);
+for(const iMidi of [65,67,69,71,74])
+{
+    const objButton=document.createElement('button'); objButton.textContent=NoteName(iMidi); objButton.addEventListener('click',()=>AddNote(iMidi)); objUi.keys.append(objButton);
+}
+RenderStaff();
+</script></body></html>
